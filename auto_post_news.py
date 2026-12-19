@@ -8,9 +8,13 @@ Intended to run via crontab twice daily (morning + evening).
 
 import os
 import re
+import json
+import time
 import random
 import logging
+from datetime import datetime
 from difflib import SequenceMatcher
+from pathlib import Path
 
 import feedparser
 import praw
@@ -109,6 +113,85 @@ MAX_RETRIES = 5
 RETRY_DELAY = 10
 DEDUP_THRESHOLD = 0.55
 REDDIT_DUP_THRESHOLD = 0.55
+
+# --- Failure notification ---
+
+NOTIFY_STATE_FILE = Path(__file__).resolve().parent / ".failure_notify_state.json"
+NOTIFY_COOLDOWN_HOURS = 24
+CRON_LOG = Path(__file__).resolve().parent / "cron.log"
+LOG_TAIL_CHARS = 2000
+
+
+def _load_notify_state():
+    try:
+        with open(NOTIFY_STATE_FILE) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def _save_notify_state(state):
+    NOTIFY_STATE_FILE.write_text(json.dumps(state, indent=2))
+
+
+def reset_failure_notification():
+    """Clear pending failure state after a successful run."""
+    try:
+        NOTIFY_STATE_FILE.unlink(missing_ok=True)
+    except OSError as e:
+        log.warning(f"Could not reset notification state: {e}")
+
+
+def notify_failure(reason):
+    """DM the configured recipient via Reddit when a run fails.
+
+    Rate-limited to once per NOTIFY_COOLDOWN_HOURS so a persistent outage
+    (e.g. dead Perplexity session) doesn't spam 3 messages a day. If the
+    cooldown is active but the send itself previously failed, retry anyway.
+    """
+    if os.environ.get("DRY_RUN") == "1":
+        return
+
+    state = _load_notify_state()
+    last_sent = state.get("last_sent_ts", 0)
+    hours_since = (time.time() - last_sent) / 3600
+    if last_sent and hours_since < NOTIFY_COOLDOWN_HOURS:
+        log.info(
+            f"{DIM}Failure notification suppressed (sent {hours_since:.1f}h ago, "
+            f"cooldown {NOTIFY_COOLDOWN_HOURS}h){RESET}"
+        )
+        return
+
+    recipient = os.environ.get("NOTIFY_REDDIT_USERNAME") or os.environ.get("REDDIT_USERNAME")
+    if not recipient:
+        log.warning("No recipient for failure notification (NOTIFY_REDDIT_USERNAME/REDDIT_USERNAME unset)")
+        return
+
+    # Attach a tail of the log for context
+    log_tail = ""
+    try:
+        log_tail = CRON_LOG.read_text(errors="replace")[-LOG_TAIL_CHARS:]
+    except OSError:
+        pass
+
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M %Z")
+    body = (
+        f"Auto Post News failed on **{timestamp}**.\n\n"
+        f"**Reason:** {reason}\n\n"
+        f"---\nLast log output:\n\n```\n{log_tail}\n```"
+    )
+
+    try:
+        reddit = initialize_reddit()
+        reddit.redditor(recipient).message(
+            subject="[Auto Post News] Run failed",
+            message=body,
+        )
+        log.info(f"{MAGENTA}Failure notification sent to u/{recipient}{RESET}")
+        _save_notify_state({"last_sent_ts": time.time(), "last_reason": reason})
+    except Exception as e:
+        # Don't record state so the next run retries the notification
+        log.error(f"Failed to send failure notification: {e}")
 
 
 def decode_google_news_url(url):
@@ -316,10 +399,17 @@ def main(dry_run=False):
     )
     if not summary or len(summary) < 160:
         log.error("Failed to get summary or summary too short. Exiting.")
+        notify_failure(
+            f"Summary generation failed for article \"{article['title']}\"\n\n"
+            f"URL: {article['url']}\n\n"
+            f"Most likely the Perplexity session cookies in the Firefox profile "
+            f"have expired (sign-in wall). Log in to perplexity.ai in Firefox to fix."
+        )
         return
 
     log.info(f"{BLUE}Posting to Reddit...{RESET}")
     post_to_reddit(article, summary)
+    reset_failure_notification()
     log.info(f"{GREEN}{BOLD}Done ✓{RESET}")
 
 
@@ -329,4 +419,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="Only fetch feeds, filter, and check Reddit duplicates — no summarizing or posting")
     args = parser.parse_args()
-    main(dry_run=args.dry_run)
+    if args.dry_run:
+        os.environ["DRY_RUN"] = "1"
+    try:
+        main(dry_run=args.dry_run)
+    except Exception as e:
+        log.exception(f"Unexpected crash: {e}")
+        notify_failure(f"Unexpected crash: {e!r}")
+        raise SystemExit(1)

@@ -138,3 +138,6 @@ dmypy.json
 typings/*
 .DS_Store
 .replit
+
+# failure notifier state
+.failure_notify_state.json
